@@ -1,0 +1,200 @@
+spring:
+  application:
+    name: temk-chatbot-multitenant
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    # Credenciales del esquema propio `ia`. Se declaran aqui (y no solo en el perfil `local`) porque el
+    # despliegue inyecta DATABASE_URL/DATABASE_USER/DATABASE_PASSWORD: sin esta traduccion el contenedor
+    # no arranca (`Failed to configure a DataSource`), porque Spring Boot no lee esos nombres por si solo.
+    # Si falta la variable en produccion el arranque falla cerrado: conexion rechazada, no un fallback mudo.
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5433/temk_chatbot}
+    username: ${DATABASE_USER:chatbot}
+    password: ${DATABASE_PASSWORD:chatbot}
+    hikari:
+      # El esquema propio del servicio es `ia`; el repo de memoria consulta sin calificar.
+      connection-init-sql: SET search_path TO ia, public
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    schemas: ia
+    default-schema: ia
+    create-schemas: true
+  ai:
+    deepseek:
+      api-key: ${LLM_API_KEY:}
+      base-url: ${LLM_BASE_URL:https://api.deepseek.com}
+      chat:
+        options:
+          model: ${LLM_MODEL:deepseek-flash}
+          temperature: 0.3
+          max-tokens: 1024
+    retry:
+      # Reintentos acotados de la llamada al modelo (ADR 0009): 2 reintentos y backoff corto.
+      max-attempts: 2
+      backoff:
+        initial-interval: 500ms
+        multiplier: 2
+        max-interval: 2s
+      # 408 (timeout) y 429 (rate limit) son transitorios: SÍ se reintentan.
+      on-http-codes: 408,429
+      # El resto de 4xx son errores del cliente, no transitorios: no se reintentan.
+      exclude-on-http-codes: 400,401,403,404,409,422
+    chat:
+      memory:
+        repository:
+          jdbc:
+            # La tabla la crea Flyway V1 (nunca la inicializa Spring AI).
+            initialize-schema: never
+
+server:
+  port: ${PORT:8000}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+logging:
+  level:
+    root: INFO
+
+chatbot:
+  # Perfil de negocio (ADR 0022): un despliegue por tenant. Todo lo que identifica al negocio entra por
+  # variables de entorno; el codigo no contiene nombres, ciudades ni verticales.
+  tenant:
+    # El campo del record es `defaultTenant`: la clave relajada correcta es `default-tenant`.
+    # Con `default` el binding no enlazaba y `@DefaultValue("kamerinos")` ganaba para cualquier tenant.
+    default-tenant: ${IA_TENANT_DEFAULT:kamerinos}
+    # Nombre visible del negocio en los prompts.
+    display-name: ${IA_TENANT_DISPLAY_NAME:Kamerinos SPA Bogota}
+    # Nombre visible del asistente (por ejemplo Toby en MotionParts).
+    agent-name: ${IA_TENANT_AGENT_NAME:Asistente}
+    # Vertical del negocio: estetica, automotriz, clinica...
+    vertical: ${IA_TENANT_VERTICAL:estetica}
+    # Descripcion corta que el prompt usa para presentar el negocio.
+    description: ${IA_TENANT_DESCRIPTION:centro de estetica y bienestar}
+    # Ciudad de la sede.
+    city: ${IA_TENANT_CITY:Bogota}
+    # Locale (formatos de fecha y moneda), moneda ISO 4217 e idioma visible del prompt.
+    locale: ${IA_TENANT_LOCALE:es-CO}
+    currency: ${IA_TENANT_CURRENCY:COP}
+    language-name: ${IA_TENANT_LANGUAGE_NAME:espanol de Colombia}
+    # Zona horaria del negocio: fechas relativas y horas de agenda (R13).
+    timezone: ${IA_TENANT_TIMEZONE:America/Bogota}
+  # Handoff (ADR 0027): perfil de temas sensibles del despliegue. BEAUTY = salud de estetica;
+  # AUTOMOTIVE = seguridad vial (frenos, airbags, neumaticos, direccion) + salud. Los reclamos y las
+  # peticiones explicitas son comunes. Las listas extra suman frases propias del negocio.
+  handoff:
+    profile: ${IA_HANDOFF_PROFILE:BEAUTY}
+    extra-safety-topics: ${IA_HANDOFF_EXTRA_SAFETY_TOPICS:}
+    extra-complaint-topics: ${IA_HANDOFF_EXTRA_COMPLAINT_TOPICS:}
+    extra-explicit-request-topics: ${IA_HANDOFF_EXTRA_EXPLICIT_REQUEST_TOPICS:}
+  # Frontend del negocio para enlaces profundos (R12). Vacio = las herramientas de enlace responden
+  # ok=false y el modelo no inventa URL.
+  frontend:
+    base-url: ${IA_FRONTEND_BASE_URL:}
+  # Escrituras de agenda (Fase 2, ADR 0008/0012/0021). Apagadas por defecto: crean, mueven y cancelan
+  # citas reales. La confirmacion explicita es una accion pendiente que solo se canjea en un turno
+  # posterior de la misma conversacion.
+  tools:
+    write:
+      enabled: ${IA_TOOLS_WRITE_ENABLED:false}
+      pending-ttl: ${IA_TOOLS_WRITE_PENDING_TTL:10m}
+  # RAG (Fase 4; apagado por defecto). El proveedor de embeddings es cloud por defecto y cada
+  # despliegue puede cambiarlo a local (Ollama) sin tocar codigo (ADR 0024). Cambiar de proveedor o de
+  # modelo exige reindexar los vectores: las dimensiones deben coincidir con la columna vectorial.
+  rag:
+    enabled: ${IA_RAG_ENABLED:false}
+    provider: ${IA_RAG_PROVIDER:CLOUD}
+    cloud-base-url: ${IA_RAG_CLOUD_BASE_URL:https://api.openai.com}
+    cloud-api-key: ${IA_RAG_CLOUD_API_KEY:}
+    cloud-model: ${IA_RAG_CLOUD_MODEL:text-embedding-3-small}
+    cloud-dimensions: ${IA_RAG_CLOUD_DIMENSIONS:1536}
+    local-base-url: ${IA_RAG_LOCAL_BASE_URL:http://localhost:11434}
+    local-model: ${IA_RAG_LOCAL_MODEL:nomic-embed-text}
+    local-dimensions: ${IA_RAG_LOCAL_DIMENSIONS:768}
+    connect-timeout: ${IA_RAG_EMBEDDING_CONNECT_TIMEOUT:3s}
+    read-timeout: ${IA_RAG_EMBEDDING_READ_TIMEOUT:20s}
+    # Recuperacion (Fase 4): fragmentos que se devuelven y umbral de similitud de coseno.
+    top-k: ${IA_RAG_TOP_K:5}
+    min-similarity: ${IA_RAG_MIN_SIMILARITY:0.75}
+    # Chunking aproximado por palabras: 600 palabras ~ 780 tokens, dentro de la recomendacion 500-800.
+    chunk-size: ${IA_RAG_CHUNK_SIZE:600}
+    chunk-overlap: ${IA_RAG_CHUNK_OVERLAP:100}
+    max-chunks-per-document: ${IA_RAG_MAX_CHUNKS_PER_DOCUMENT:500}
+    # Ingesta opcional al arrancar (directorio con .md/.txt). Vacio = no se ingiere nada.
+    ingest-path: ${IA_RAG_INGEST_PATH:}
+  agent:
+    # Ventana de memoria: mensajes que se envian al modelo (D-MEM).
+    memory-window: ${IA_AGENT_MEMORY_WINDOW:10}
+    # Prompt de sistema versionado del agente CLIENTAS. Es parte del perfil de negocio: cada tenant puede
+    # apuntar a su propio fichero sin recompilar (classpath: o file:).
+    customer-prompt: ${IA_TENANT_PROMPT:classpath:prompts/customer-agent.v7.md}
+    # Perfil de herramientas del agente CLIENTAS: customer (Kamerinos: catalogo y agenda) o
+    # motionparts (Toby: catalogo, stock, compatibilidad y garaje). Es configuracion del despliegue.
+    tools-profile: ${IA_AGENT_TOOLS_PROFILE:customer}
+  # Tope de coste por tenant y por conversacion (ADR 0010). Fuente de verdad: `ia.turn_log` (tokens y
+  # latencia por turno), sin contador en memoria: un reinicio no borra el consumo acumulado.
+  cost-guard:
+    # Permite apagarlo sin desplegar codigo nuevo.
+    enabled: ${IA_COST_GUARD_ENABLED:true}
+    # Ventana movil de los topes; se alinea con la del backend (30 mensajes por hora y por sesion anonima).
+    window: ${IA_COST_GUARD_WINDOW:1h}
+    # Por tenant: 240 turnos/hora = 4 por minuto sostenidos. El backend ya limita a 20 req/min por IP y a
+    # 30 mensajes/hora por sesion anonima, asi que este tope solo salta con muchas clientas a la vez o con
+    # un bucle o abuso; es el primero de los cuatro topes que acota el coste de un tenant entero.
+    tenant-max-turns: ${IA_COST_GUARD_TENANT_MAX_TURNS:240}
+    # 1.000.000 tokens/hora por tenant: el turno medido en el E2E de la Fase 1 gasto ~4.000 tokens
+    # (3.750 de entrada + 317 de salida), asi que 240 turnos caben justo por debajo.
+    tenant-max-tokens: ${IA_COST_GUARD_TENANT_MAX_TOKENS:1000000}
+    # Por conversacion: 30 turnos/hora, el mismo numero que el tope de sesion anonima del backend
+    # (ANONYMOUS_MESSAGE_CAP), para no cortar antes que el gateway.
+    conversation-max-turns: ${IA_COST_GUARD_CONVERSATION_MAX_TURNS:30}
+    # 150.000 tokens/hora por conversacion: 30 turnos x ~4.000 tokens = 120.000, con holgura por si crecen
+    # el prompt o la memoria.
+    conversation-max-tokens: ${IA_COST_GUARD_CONVERSATION_MAX_TOKENS:150000}
+    # Por ORIGEN del turno (ADR 0020 / H-04): 60 turnos/hora. Es el tope que corta a un abuso desde una sola
+    # IP, que antes podia quemar los 240 del tenant en ~12 minutos y dejar fuera a todas las clientas. Con
+    # 60, una IP consume como maximo un cuarto del presupuesto del tenant; el tope del tenant queda como
+    # senal de capacidad. La clave de origen es el usuario si el turno esta identificado, el claim
+    # `originKey` cuando el canal no tiene IP (WhatsApp: `wa:<hash(waId)>`, B7) y la IP resuelta por el
+    # backend si es anonimo: el claim `clientIp` ya lo emite el backend del piloto (su PR #84), asi que el
+    # canal anonimo esta cubierto; evidencia en docs/contracts/h04-origin-claim-validation.md. Ni el
+    # usuario, ni la IP, ni el `waId` hasheado se pueden rotar.
+    origin-max-turns: ${IA_COST_GUARD_ORIGIN_MAX_TURNS:60}
+    # Sal del hash con el que se guarda el origen en `ia.turn_log` (nunca la IP en claro). Fallo cerrado
+    # (HN-01): fuera del perfil local el ARRANQUE FALLA si la sal falta, esta en blanco, mide menos de 16
+    # caracteres o es la constante legada del repo (con ella una IP se revertia por fuerza bruta). En local
+    # sin sal se genera una aleatoria por proceso. Genera el valor con: openssl rand -hex 32.
+    origin-salt: ${IA_COST_GUARD_ORIGIN_SALT:}
+  llm:
+    # Timeouts del cliente HTTP hacia el modelo (ADR 0009). Aparte del cliente del backend.
+    connect-timeout: ${LLM_CONNECT_TIMEOUT:3s}
+    read-timeout: ${LLM_READ_TIMEOUT:10s}
+    # Tope total del turno conversacional (llamada al modelo + herramientas).
+    # Escalera end-to-end (ADR 0014): read-timeout (10s) < turn-deadline (20s) < IA_BOT_TIMEOUT_MS
+    # del backend (25s). El deadline NUNCA debe superar el timeout con el que NestJS llama a este
+    # servicio: si lo supera, el backend corta antes y quedan turnos huerfanos gastando tokens.
+    turn-deadline: ${LLM_TURN_DEADLINE:20s}
+  backend:
+    base-url: ${BACKEND_URL:http://localhost:3001}
+    internal-api-key: ${INTERNAL_API_KEY:}
+    # Timeouts explicitos del cliente HTTP hacia NestJS (AGENTS.md, seccion 8).
+    connect-timeout: ${BACKEND_CONNECT_TIMEOUT:1s}
+    read-timeout: ${BACKEND_READ_TIMEOUT:5s}
+  chat-api:
+    # Clave de servicio en la direccion NestJS -> IA (IA_BOT_API_KEY; distinta de INTERNAL_API_KEY).
+    service-key: ${IA_BOT_API_KEY:}
+  turn-token:
+    # Verificacion asimetrica ES256 (P-256): solo claves publicas, seleccionadas por kid (ADR 0006).
+    # Dos ranuras para rotar sin cortar el servicio (current firma; previous sigue aceptada).
+    audience: ${TURN_TOKEN_AUDIENCE:saaspa-ia}
+    issuer: ${TURN_TOKEN_ISSUER:}
+    keys:
+      - kid: ${TURN_TOKEN_KEY_CURRENT_KID:}
+        public-key: ${TURN_TOKEN_KEY_CURRENT_PUBLIC_KEY:}
+      - kid: ${TURN_TOKEN_KEY_PREVIOUS_KID:}
+        public-key: ${TURN_TOKEN_KEY_PREVIOUS_PUBLIC_KEY:}

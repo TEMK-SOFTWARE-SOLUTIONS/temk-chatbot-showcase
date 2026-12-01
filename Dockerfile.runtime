@@ -1,0 +1,26 @@
+# Runtime image for the published multi-arch manifest.
+# The JAR is built once on the x64 runner; this stage only copies the artifact onto the
+# architecture-specific JRE (same pattern as MotionParts-Backend). No Maven/QEMU here.
+FROM docker.io/library/eclipse-temurin:21-jre
+
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0" \
+    HOME=/tmp
+
+WORKDIR /app
+
+RUN groupadd --system --gid 10001 spring \
+ && useradd --system --uid 10001 --gid spring --no-create-home --shell /usr/sbin/nologin spring \
+ && chown spring:spring /app
+
+# curl para el healthcheck del compose (`/actuator/health`): la JRE no lo trae.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY app.jar /app/app.jar
+
+USER spring
+
+EXPOSE 8000
+
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]

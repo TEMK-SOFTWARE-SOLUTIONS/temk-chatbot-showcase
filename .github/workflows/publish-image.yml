@@ -1,0 +1,150 @@
+name: Publish image
+
+# Publica la imagen multi-arch (amd64 + arm64) en GHCR.
+# El JAR se compila UNA vez en el runner x64; las imágenes runtime solo copian el
+# artefacto sobre eclipse-temurin:21-jre de cada arquitectura (sin Maven bajo QEMU).
+#
+# Tags:
+#   sha-<short>  manifiesto multi-arch inmutable (rollback exacto)
+#   staging      manifiesto multi-arch del último main que pasó este workflow
+#
+# La imagen la consume MotionParts-Infra (servicio `chatbot` del stack de staging).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build JAR
+    runs-on: [self-hosted, linux, x64, fedora-44]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build boot jar
+        run: ./mvnw -B -DskipTests package
+
+      - name: Stage artifact
+        run: |
+          set -euo pipefail
+          mkdir -p runtime
+          JAR="$(find target -maxdepth 1 -type f -name '*.jar' ! -name '*.original' | head -n1)"
+          test -n "$JAR"
+          cp "$JAR" runtime/app.jar
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatbot-runtime
+          path: runtime/app.jar
+          if-no-files-found: error
+          retention-days: 3
+
+  image:
+    name: Package ${{ matrix.arch }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: [self-hosted, linux, x64, fedora-44]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: chatbot-runtime
+          path: runtime
+
+      - name: Resolve image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push runtime image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          cp Dockerfile.runtime runtime/Dockerfile
+          docker build --platform "linux/${ARCH}" \
+            -f runtime/Dockerfile \
+            -t "$IMAGE:sha-${GITHUB_SHA::7}-${ARCH}" \
+            runtime
+          docker push "$IMAGE:sha-${GITHUB_SHA::7}-${ARCH}"
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            docker tag "$IMAGE:sha-${GITHUB_SHA::7}-${ARCH}" "$IMAGE:staging-${ARCH}"
+            docker push "$IMAGE:staging-${ARCH}"
+          fi
+
+  manifest:
+    name: Publish multi-arch manifest
+    needs: image
+    runs-on: [self-hosted, linux, x64, fedora-44]
+    timeout-minutes: 15
+    steps:
+      - name: Resolve image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Create and push sha manifest
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="sha-${GITHUB_SHA::7}"
+          docker manifest rm "$IMAGE:$IMAGE_TAG" 2>/dev/null || true
+          docker rmi "$IMAGE:$IMAGE_TAG" 2>/dev/null || true
+          docker manifest create --amend "$IMAGE:$IMAGE_TAG" \
+            "$IMAGE:${IMAGE_TAG}-amd64" \
+            "$IMAGE:${IMAGE_TAG}-arm64"
+          docker manifest push "$IMAGE:$IMAGE_TAG"
+          docker manifest inspect "$IMAGE:$IMAGE_TAG" | grep -q 'arm64'
+          docker manifest inspect "$IMAGE:$IMAGE_TAG" | grep -q 'amd64'
+
+      - name: Create and push staging manifest
+        if: github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="sha-${GITHUB_SHA::7}"
+          docker manifest rm "$IMAGE:staging" 2>/dev/null || true
+          docker rmi "$IMAGE:staging" 2>/dev/null || true
+          docker manifest create --amend "$IMAGE:staging" \
+            "$IMAGE:${IMAGE_TAG}-amd64" \
+            "$IMAGE:${IMAGE_TAG}-arm64"
+          docker manifest push "$IMAGE:staging"
+          docker manifest inspect "$IMAGE:staging" | grep -q 'arm64'
+          docker manifest inspect "$IMAGE:staging" | grep -q 'amd64'

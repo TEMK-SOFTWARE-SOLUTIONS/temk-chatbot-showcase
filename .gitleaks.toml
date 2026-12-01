@@ -1,0 +1,25 @@
+# TEMK ChatBot MultiTenant — gitleaks config
+#   gitleaks detect --source . --no-git --redact --config .gitleaks.toml -v
+
+# REQUIRED: without useDefault=true, passing this file via --config replaces the
+# default ruleset with an empty one and every scan would trivially report 0 leaks.
+[extend]
+useDefault = true
+
+[allowlist]
+paths = [
+  '''(^|/)\.git/''',
+  '''(^|/)target/''',
+  '''(^|/)src/test/''',
+  '''.*\.png$''',
+  '''.*\.jpg$''',
+  '''.*\.jpeg$''',
+  '''.*\.ico$'''
+]
+
+# Placeholders/dummies de ejemplo (no son secretos reales).
+regexes = [
+  '''dummy''',
+  '''test-origin-salt''',
+  '''salt-de-ejemplo-local-no-produccion'''
+]

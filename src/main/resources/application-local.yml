@@ -1,0 +1,7 @@
+# Perfil `local`: solo lo que NO es comun al despliegue.
+# Las credenciales del datasource viven en `application.yml` (comunes): aqui no se duplican para no
+# tener dos fuentes de verdad. Este perfil apunta al docker-compose de desarrollo (pgvector pg15).
+
+logging:
+  level:
+    com.temk.chatbot: DEBUG

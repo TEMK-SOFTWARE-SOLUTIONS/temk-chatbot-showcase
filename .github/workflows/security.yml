@@ -1,0 +1,125 @@
+name: Security
+
+# Security gate. Runs on every pull request and on pushes to main/develop.
+# Free stack (no SonarCloud plan): Gitleaks for secrets, Semgrep for SAST and
+# OSV-Scanner for dependency vulnerabilities. See ADR 0023.
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: Secret scan (Gitleaks)
+    runs-on: [self-hosted, linux, x64, fedora-44]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Gitleaks (verified release)
+        run: |
+          set -euo pipefail
+          GL_VERSION=8.21.2
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GL_VERSION}"
+          curl -sSfL --proto '=https' --proto-redir '=https' -o /tmp/gitleaks.tar.gz "${base}/gitleaks_${GL_VERSION}_linux_x64.tar.gz"
+          curl -sSfL --proto '=https' --proto-redir '=https' -o /tmp/gitleaks-checksums.txt "${base}/gitleaks_${GL_VERSION}_checksums.txt"
+          expected="$(grep "gitleaks_${GL_VERSION}_linux_x64.tar.gz" /tmp/gitleaks-checksums.txt | awk '{print $1}')"
+          actual="$(sha256sum /tmp/gitleaks.tar.gz | awk '{print $1}')"
+          if [ "$expected" != "$actual" ]; then
+            echo "Gitleaks checksum mismatch"; exit 1
+          fi
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+
+      - name: Run Gitleaks
+        run: /tmp/gitleaks detect --source . --no-git --redact --config .gitleaks.toml -v
+
+  semgrep:
+    name: SAST (Semgrep)
+    runs-on: [self-hosted, linux, x64, fedora-44]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Image pinned by digest (tag is the human-readable version). The code stays on the runner:
+      # no Semgrep account or token is used and telemetry is disabled.
+      - name: Run Semgrep
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD:/src:z" -w /src \
+            docker.io/semgrep/semgrep@sha256:2e45517a85e13a9cca14a2a00df6bb48affd66b8ebfae1b0991cd57578362fb0 \
+            semgrep scan \
+              --config p/java \
+              --config p/owasp-top-ten \
+              --severity ERROR \
+              --error \
+              --metrics=off \
+              --disable-version-check \
+              --sarif --output semgrep.sarif
+
+      - name: Upload Semgrep report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-sarif
+          path: semgrep.sarif
+          if-no-files-found: ignore
+
+  osv:
+    name: Dependency scan (OSV)
+    runs-on: [self-hosted, linux, x64, fedora-44]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Pinned version + checksum verification (never "latest").
+      - name: Install OSV-Scanner (pinned, verified)
+        run: |
+          set -euo pipefail
+          OSV_VERSION=2.7.0
+          base="https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}"
+          curl -sSfL -o /tmp/osv-scanner "${base}/osv-scanner_linux_amd64"
+          curl -sSfL -o /tmp/osv_SHA256SUMS "${base}/osv-scanner_SHA256SUMS"
+          expected="$(grep 'osv-scanner_linux_amd64$' /tmp/osv_SHA256SUMS | awk '{print $1}')"
+          actual="$(sha256sum /tmp/osv-scanner | awk '{print $1}')"
+          if [ "$expected" != "$actual" ]; then
+            echo "OSV-Scanner checksum mismatch"; exit 1
+          fi
+          chmod +x /tmp/osv-scanner
+
+      # Exit codes: 0 = no findings, 1 = findings, anything else = scanner failure.
+      # Findings fail the job (fail closed); the JSON report is kept as an artifact.
+      - name: Scan Maven dependencies
+        run: |
+          set +e
+          /tmp/osv-scanner scan --lockfile=pom.xml --format json --output-file=osv.json
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then
+            echo "osv-scanner failed with exit code $code — failing closed."
+            exit 1
+          fi
+          if [ "$code" -eq 1 ]; then
+            jq -r '.results[]?.packages[]? | .package.name as $p | .vulnerabilities[]? | "[\($p)] \(.id) severity=\(.database_specific.severity // "?")"' osv.json || true
+            echo "OSV found dependency vulnerabilities."
+            exit 1
+          fi
+
+      - name: Upload OSV report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: osv-json
+          path: osv.json
+          if-no-files-found: ignore
